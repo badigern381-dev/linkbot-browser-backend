@@ -430,6 +430,7 @@ def run_backend() -> int:
         cf_seq = 0
         cf_log = Path("/dev/null")
         current_url = ""
+        tunnel_ready = False
         last_publish_ok = 0.0
         next_publish_at = 0.0
         last_probe = 0.0
@@ -467,10 +468,12 @@ def run_backend() -> int:
                 probe_failures = 0
                 last_probe = 0.0
                 next_publish_at = 0.0
+                tunnel_ready = False
                 if current_url:
                     log(f"cloudflared url: {current_url}")
                     if wait_tunnel_live(current_url, 45.0):
                         log("tunnel healthz reachable")
+                        tunnel_ready = True
                     else:
                         log("tunnel not reachable yet; continuing to probe")
                 else:
@@ -478,17 +481,20 @@ def run_backend() -> int:
                         "cloudflared did not print a tunnel URL "
                         f"(rc={cf_proc.poll()}); see {cf_log}"
                     )
+                    if cf_proc.poll() is None:
+                        stop_proc(cf_proc)
+                    cf_proc = None
                     time.sleep(3.0)
-                    if cf_proc.poll() is not None:
-                        continue
-                    # Still running: give it the next loop to print its URL.
                     continue
 
             now = time.monotonic()
             if current_url and now - last_probe >= PROBE_EVERY:
                 last_probe = now
                 if probe_tunnel(current_url):
+                    if not tunnel_ready:
+                        log("tunnel is reachable now")
                     probe_failures = 0
+                    tunnel_ready = True
                 else:
                     probe_failures += 1
                     log(f"tunnel probe failed ({probe_failures}/4)")
@@ -498,10 +504,11 @@ def run_backend() -> int:
                             stop_proc(cf_proc)
                         cf_proc = None
                         current_url = ""
+                        tunnel_ready = False
                         continue
 
             now = time.monotonic()
-            if current_url and not handed_off and now >= next_publish_at:
+            if current_url and tunnel_ready and not handed_off and now >= next_publish_at:
                 if publish_ntfy(topic, current_url):
                     last_publish_ok = now
                     next_publish_at = now + PUBLISH_EVERY
