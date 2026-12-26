@@ -36,10 +36,17 @@ from playwright.sync_api import sync_playwright
 import browser_env as _benv
 
 try:  # free CAPTCHA helpers (optional; worker still runs without them)
-    from captcha_solver import click_turnstile, solve_recaptcha_audio
+    from captcha_solver import (
+        click_turnstile,
+        recaptcha_blocked,
+        solve_recaptcha_audio,
+    )
 except Exception:  # noqa: BLE001
     click_turnstile = None  # type: ignore[assignment]
     solve_recaptcha_audio = None  # type: ignore[assignment]
+
+    def recaptcha_blocked(page) -> bool:  # type: ignore[misc]
+        return False
 
 MOBILE_UA = (
     "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
@@ -1085,6 +1092,17 @@ def main(argv: list[str]) -> None:
                             )
                         if solved:
                             page.wait_for_timeout(1500)
+                        elif recaptcha_blocked(page):
+                            # Google refuses this network ("Try again later /
+                            # automated queries").  Repeating the solver every
+                            # 12 s just burns the whole worker timeout.
+                            if debug:
+                                print(
+                                    "recaptcha blocked by Google; aborting worker",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                            break
                     continue
 
                 # Turnstile / Cloudflare widget: click its checkbox area.

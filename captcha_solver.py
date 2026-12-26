@@ -24,6 +24,42 @@ import time
 ANCHOR_HINTS = ("recaptcha/api2/anchor", "recaptcha/enterprise/anchor")
 BFRAME_HINTS = ("recaptcha/api2/bframe", "recaptcha/enterprise/bframe")
 TURNSTILE_HOST = "challenges.cloudflare.com"
+RECAPTCHA_BLOCKED_MARKERS = (
+    "Try again later",
+    "automated queries",
+    "can't process your request",
+)
+
+
+def recaptcha_blocked_text(text: str) -> bool:
+    """True when Google refused the challenge for this IP/network."""
+    return any(marker in (text or "") for marker in RECAPTCHA_BLOCKED_MARKERS)
+
+
+def recaptcha_blocked(page) -> bool:
+    """Detect reCAPTCHA's network-reputation refusal in any open frame.
+
+    Google answers flagged datacenter IPs with "Try again later - Your
+    computer or network may be sending automated queries".  Retrying in the
+    same browser only repeats the refusal, so callers should stop early.
+    """
+    for frame in list(getattr(page, "frames", []) or []):
+        url = getattr(frame, "url", "") or ""
+        if not any(hint in url for hint in BFRAME_HINTS):
+            continue
+        try:
+            text = str(
+                frame.evaluate(
+                    "() => ((document.body && document.body.innerText) || '')"
+                    ".slice(0, 400)"
+                )
+                or ""
+            )
+        except Exception:  # noqa: BLE001 - frame may have navigated away
+            continue
+        if recaptcha_blocked_text(text):
+            return True
+    return False
 
 MOBILE_UA = (
     "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
@@ -324,11 +360,7 @@ def solve_recaptcha_audio(
                 page.wait_for_timeout(200)
         return False
 
-    blocked_markers = (
-        "Try again later",
-        "automated queries",
-        "can't process your request",
-    )
+    blocked_markers = RECAPTCHA_BLOCKED_MARKERS
 
     for attempt in range(1, rounds + 1):
         if checked():
