@@ -198,10 +198,16 @@ def solve_recaptcha_audio(
     ``budget`` caps the total wall time spent solving so the gate worker can
     exit cleanly before the phone server kills it.
     """
-    hard_deadline = time.monotonic() + budget if budget else None
+    started = time.monotonic()
+    hard_deadline = started + budget if budget else None
 
     def expired() -> bool:
         return hard_deadline is not None and time.monotonic() >= hard_deadline
+
+    def _dbg(message: str) -> None:
+        if debug:
+            elapsed = time.monotonic() - started
+            _debug(True, f"recaptcha +{elapsed:.1f}s {message.removeprefix('recaptcha ')}")
 
     def frame(hints: tuple[str, ...]):
         try:
@@ -234,7 +240,7 @@ def solve_recaptcha_audio(
     try:
         anchor.click("#recaptcha-anchor", timeout=5000)
     except Exception as exc:  # noqa: BLE001
-        _debug(debug, f"recaptcha anchor click failed: {exc}")
+        _dbg(f"recaptcha anchor click failed: {exc}")
         try:
             anchor.eval_on_selector("#recaptcha-anchor", "el => el.click()")
         except Exception:  # noqa: BLE001
@@ -341,7 +347,7 @@ def solve_recaptcha_audio(
         while time.monotonic() < wait_until and not src and not expired():
             text_now = bframe_text()
             if any(marker in text_now for marker in blocked_markers):
-                _debug(debug, f"recaptcha blocked: {text_now[:120]!r}")
+                _dbg(f"recaptcha blocked: {text_now[:120]!r}")
                 return False
             now = time.monotonic()
             if clicks == 0 or (clicks < 3 and now - clicked_at > 3.5):
@@ -352,7 +358,7 @@ def solve_recaptcha_audio(
             src = audio_src()
 
         if not src:
-            _debug(debug, f"recaptcha audio {attempt}: no audio source")
+            _dbg(f"recaptcha audio {attempt}: no audio source")
             click_selector("#recaptcha-reload-button")
             page.wait_for_timeout(1200)
             continue
@@ -361,7 +367,7 @@ def solve_recaptcha_audio(
             break
         data = _download_audio(page, src)
         text = _transcribe(data) if data else None
-        _debug(debug, f"recaptcha audio {attempt}: {text!r}")
+        _dbg(f"recaptcha audio {attempt}: {text!r}")
         if not text:
             click_selector("#recaptcha-reload-button")
             page.wait_for_timeout(1200)
@@ -381,11 +387,11 @@ def solve_recaptcha_audio(
                 )
                 filled = True
             except Exception as exc:  # noqa: BLE001
-                _debug(debug, f"recaptcha fill failed: {exc}")
+                _dbg(f"recaptcha fill failed: {exc}")
         if not filled:
             return False
         if not click_selector("#recaptcha-verify-button", timeout=4000):
-            _debug(debug, "recaptcha submit failed")
+            _dbg("recaptcha submit failed")
             return False
 
         # Poll for success instead of a fixed sleep: the anchor normally flips
@@ -393,19 +399,19 @@ def solve_recaptcha_audio(
         verify_until = min(time.monotonic() + 6.0, hard_deadline or 1e18)
         while time.monotonic() < verify_until:
             if checked():
-                _debug(debug, f"recaptcha solved on attempt {attempt}")
+                _dbg(f"recaptcha solved on attempt {attempt}")
                 return True
             page.wait_for_timeout(400)
         if checked():
-            _debug(debug, f"recaptcha solved on attempt {attempt}")
+            _dbg(f"recaptcha solved on attempt {attempt}")
             return True
 
         msg = bframe_text()
         if any(marker in msg for marker in blocked_markers):
-            _debug(debug, f"recaptcha blocked: {msg[:120]!r}")
+            _dbg(f"recaptcha blocked: {msg[:120]!r}")
             return False
         if "Multiple correct solutions" in msg:
-            _debug(debug, "recaptcha asked for multiple solutions; reloading")
+            _dbg("recaptcha asked for multiple solutions; reloading")
             click_selector("#recaptcha-reload-button")
             page.wait_for_timeout(1000)
         # A wrong answer usually loads a fresh clip automatically.

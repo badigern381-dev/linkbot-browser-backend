@@ -107,7 +107,12 @@ def _run_job(
             full_err = err_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             full_err = ""
-        err = full_err[-2000:] if rc != -1 else "worker timeout"
+        if rc == -1:
+            err = "worker timeout"
+        elif len(full_err) > 10000:
+            err = full_err[:8000] + "\n...[trimmed]...\n" + full_err[-2000:]
+        else:
+            err = full_err
         if caller_env.get("GATE_WORKER_DEBUG") == "1" and full_err:
             try:
                 debug_log = ROOT.parent / "phone_backend" / "remote_debug.log"
