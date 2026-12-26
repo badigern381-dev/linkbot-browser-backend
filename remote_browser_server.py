@@ -135,7 +135,7 @@ def _run_job(
         with JOBS_LOCK:
             if job_id in JOBS:
                 JOBS[job_id].update(
-                    status="done", url=final, rc=rc, stderr=err[-1500:]
+                    status="done", url=final, rc=rc, stderr=err[-10000:]
                 )
         STATE["last"] = f"{script} rc={rc} at {time.strftime('%H:%M:%S')}"
         STATE["last_stderr"] = err[-800:]
