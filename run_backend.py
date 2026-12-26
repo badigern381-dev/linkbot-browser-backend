@@ -14,6 +14,7 @@ and reCAPTCHA, unlike Render's 512 MB free instance.  This script:
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -395,6 +396,40 @@ def wait_tunnel_live(url: str, timeout: float = 45.0) -> bool:
     return False
 
 
+def publish_repo_tunnel(url: str) -> bool:
+    """Commit tunnel.txt to this repo so Render can read the current URL.
+
+    The public raw file is not spoofable (only repo writers can change it),
+    unlike a public ntfy topic, and unique query strings bypass the raw CDN
+    cache.  The browser server still requires the shared auth token.
+    """
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    if not repo:
+        return False
+    path = f"/repos/{repo}/contents/tunnel.txt"
+    try:
+        sha = ""
+        try:
+            _, data = gh_request("GET", path + "?ref=main")
+            if isinstance(data, dict):
+                sha = str(data.get("sha") or "")
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
+        body = {
+            "message": "tunnel: publish browser backend URL",
+            "content": base64.b64encode((url + "\n").encode("utf-8")).decode("ascii"),
+            "branch": "main",
+        }
+        if sha:
+            body["sha"] = sha
+        status, _ = gh_request("PUT", path, body)
+        return status in (200, 201)
+    except Exception as exc:  # noqa: BLE001
+        log(f"tunnel.txt publish failed: {type(exc).__name__}: {str(exc)[:160]}")
+        return False
+
+
 def publish_ntfy(topic: str, url: str) -> bool:
     req = urllib.request.Request(
         f"https://ntfy.sh/{topic}",
@@ -457,6 +492,8 @@ def run_backend() -> int:
         current_url = ""
         tunnel_ready = False
         last_publish_ok = 0.0
+        last_repo_url = ""
+        last_repo_at = 0.0
         next_publish_at = 0.0
         last_probe = 0.0
         probe_failures = 0
@@ -534,10 +571,20 @@ def run_backend() -> int:
 
             now = time.monotonic()
             if current_url and tunnel_ready and not handed_off and now >= next_publish_at:
-                if publish_ntfy(topic, current_url):
+                if current_url != last_repo_url or now - last_repo_at >= 1500.0:
+                    if publish_repo_tunnel(current_url):
+                        last_repo_url = current_url
+                        last_repo_at = now
+                repo_ok = current_url == last_repo_url
+                ntfy_ok = publish_ntfy(topic, current_url)
+                if repo_ok or ntfy_ok:
                     last_publish_ok = now
                     next_publish_at = now + PUBLISH_EVERY
-                    log(f"published tunnel to ntfy ({current_url})")
+                    log(
+                        "published tunnel "
+                        f"(repo={'ok' if repo_ok else 'no'} "
+                        f"ntfy={'ok' if ntfy_ok else 'no'}) ({current_url})"
+                    )
                 else:
                     next_publish_at = now + 15.0
 
