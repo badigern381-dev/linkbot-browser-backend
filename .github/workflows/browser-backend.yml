@@ -66,4 +66,5 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           BACKEND_SELFTEST: ${{ github.event.inputs.selftest == 'true' && '1' || '' }}
+          BACKEND_DIAG: "1"
         run: python -u run_backend.py
