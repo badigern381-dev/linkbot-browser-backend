@@ -107,7 +107,7 @@ def _run_job(
             full_err = err_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             full_err = ""
-        err = full_err[-600:] if rc != -1 else "worker timeout"
+        err = full_err[-2000:] if rc != -1 else "worker timeout"
         if caller_env.get("GATE_WORKER_DEBUG") == "1" and full_err:
             try:
                 debug_log = ROOT.parent / "phone_backend" / "remote_debug.log"
@@ -130,10 +130,10 @@ def _run_job(
         with JOBS_LOCK:
             if job_id in JOBS:
                 JOBS[job_id].update(
-                    status="done", url=final, rc=rc, stderr=err[-300:]
+                    status="done", url=final, rc=rc, stderr=err[-1500:]
                 )
         STATE["last"] = f"{script} rc={rc} at {time.strftime('%H:%M:%S')}"
-        STATE["last_stderr"] = err[-300:]
+        STATE["last_stderr"] = err[-800:]
         STATE["busy"] = False
         LOCK.release()
 

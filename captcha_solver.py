@@ -54,6 +54,30 @@ def _anchor_checked(anchor) -> bool:
         return False
 
 
+def _anchor_state(anchor) -> tuple[bool, bool]:
+    """Return ``(checked, ready_to_click)`` for a reCAPTCHA anchor frame.
+
+    reCAPTCHA shows a disabled spinner (``recaptcha-checkbox-loading``) while
+    its site config loads.  Clicking during that phase is silently ignored, so
+    wait for the checkbox to become ready instead of burning the first click.
+    """
+    try:
+        el = anchor.query_selector("#recaptcha-anchor")
+        if not el:
+            return False, False
+        if el.get_attribute("aria-checked") == "true":
+            return True, False
+        classes = el.get_attribute("class") or ""
+        disabled = (
+            el.get_attribute("aria-disabled") == "true"
+            or "recaptcha-checkbox-disabled" in classes
+        )
+        loading = "recaptcha-checkbox-loading" in classes
+        return False, not disabled and not loading
+    except Exception:  # noqa: BLE001 - frame may be gone
+        return False, False
+
+
 def recaptcha_present(page) -> bool:
     try:
         if page.query_selector('iframe[src*="recaptcha"], .g-recaptcha'):
@@ -179,80 +203,158 @@ def solve_recaptcha_audio(
     def expired() -> bool:
         return hard_deadline is not None and time.monotonic() >= hard_deadline
 
-    anchor = _find_frame(page, ANCHOR_HINTS)
-    if anchor is None:
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline and not expired():
-            page.wait_for_timeout(500)
-            anchor = _find_frame(page, ANCHOR_HINTS)
-            if anchor is not None:
+    def frame(hints: tuple[str, ...]):
+        try:
+            return _find_frame(page, hints)
+        except Exception:  # noqa: BLE001 - frame list changes during navigation
+            return None
+
+    def checked() -> bool:
+        anchor_now = frame(ANCHOR_HINTS)
+        return bool(anchor_now is not None and _anchor_checked(anchor_now))
+
+    # Wait for the anchor frame and its checkbox to finish loading before
+    # clicking.  Clicking a disabled/loading checkbox is silently ignored and
+    # leaves the widget stuck until a full page reload.
+    anchor = None
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline and not expired():
+        anchor = frame(ANCHOR_HINTS)
+        if anchor is not None:
+            anchor_checked, ready = _anchor_state(anchor)
+            if anchor_checked:
+                return True
+            if ready:
                 break
+        page.wait_for_timeout(500)
+    anchor = frame(ANCHOR_HINTS) or anchor
     if anchor is None:
         return False
-    if _anchor_checked(anchor):
-        return True
 
     try:
         anchor.click("#recaptcha-anchor", timeout=5000)
     except Exception as exc:  # noqa: BLE001
         _debug(debug, f"recaptcha anchor click failed: {exc}")
+        try:
+            anchor.eval_on_selector("#recaptcha-anchor", "el => el.click()")
+        except Exception:  # noqa: BLE001
+            pass
 
     bframe = None
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline and not expired():
-        bframe = _find_frame(page, BFRAME_HINTS)
+        bframe = frame(BFRAME_HINTS)
         if bframe is not None:
             break
         page.wait_for_timeout(500)
 
     if bframe is None:
-        return _anchor_checked(anchor)
+        return checked()
 
     # The bframe URL appears a little before its challenge UI is rendered.
-    # Wait for the audio toggle button so the click is not lost.
     for _ in range(30):
+        if checked():
+            return True
         if expired():
-            return _anchor_checked(anchor)
+            return False
         try:
-            if bframe.query_selector("#recaptcha-audio-button"):
+            if (
+                bframe.query_selector("#recaptcha-audio-button")
+                or bframe.query_selector("#recaptcha-image-button")
+                or bframe.query_selector("#audio-source")
+            ):
                 break
         except Exception:  # noqa: BLE001
             pass
         page.wait_for_timeout(500)
-    page.wait_for_timeout(800)
+
+    def bframe_text() -> str:
+        try:
+            return str(
+                bframe.evaluate(
+                    "() => ((document.body && document.body.innerText) || '')"
+                    ".slice(0, 400)"
+                )
+                or ""
+            )
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def click_audio_button() -> bool:
+        for js in (False, True):
+            try:
+                if js:
+                    bframe.eval_on_selector(
+                        "#recaptcha-audio-button", "el => el.click()"
+                    )
+                else:
+                    bframe.click("#recaptcha-audio-button", timeout=4000)
+                return True
+            except Exception:  # noqa: BLE001 - not ready / already audio
+                page.wait_for_timeout(300)
+        return False
+
+    def audio_src() -> str:
+        try:
+            return str(
+                bframe.eval_on_selector(
+                    "#audio-source",
+                    "el => el.src || el.getAttribute('src') || ''",
+                )
+                or ""
+            )
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def click_selector(selector: str, timeout: int = 3000) -> bool:
+        for js in (False, True):
+            try:
+                if js:
+                    bframe.eval_on_selector(selector, "el => el.click()")
+                else:
+                    bframe.click(selector, timeout=timeout)
+                return True
+            except Exception:  # noqa: BLE001
+                page.wait_for_timeout(200)
+        return False
+
+    blocked_markers = (
+        "Try again later",
+        "automated queries",
+        "can't process your request",
+    )
 
     for attempt in range(1, rounds + 1):
-        if _anchor_checked(anchor):
+        if checked():
             return True
         if expired():
             break
 
-        # Switch the visual challenge to the audio challenge.
-        for _click_try in range(3):
-            try:
-                bframe.click("#recaptcha-audio-button", timeout=5000)
-                break
-            except Exception:  # noqa: BLE001 - already in audio mode / not ready
-                page.wait_for_timeout(700)
-
-        src = None
-        deadline = time.monotonic() + 18
-        while time.monotonic() < deadline and not expired():
-            try:
-                src = bframe.eval_on_selector("#audio-source", "el => el.src") or None
-            except Exception:  # noqa: BLE001
-                src = None
-            if src:
-                break
-            page.wait_for_timeout(500)
+        # Switch the visual challenge to audio mode.  If the audio source is
+        # not there yet, retry the audio toggle instead of immediately
+        # reloading (a reload while the widget is still switching drops the
+        # audio challenge altogether).
+        src = audio_src()
+        wait_until = min(time.monotonic() + 12.0, hard_deadline or 1e18)
+        clicked_at = 0.0
+        clicks = 0
+        while time.monotonic() < wait_until and not src and not expired():
+            text_now = bframe_text()
+            if any(marker in text_now for marker in blocked_markers):
+                _debug(debug, f"recaptcha blocked: {text_now[:120]!r}")
+                return False
+            now = time.monotonic()
+            if clicks == 0 or (clicks < 3 and now - clicked_at > 3.5):
+                click_audio_button()
+                clicked_at = now
+                clicks += 1
+            page.wait_for_timeout(400)
+            src = audio_src()
 
         if not src:
             _debug(debug, f"recaptcha audio {attempt}: no audio source")
-            try:
-                bframe.click("#recaptcha-reload-button", timeout=3000)
-            except Exception:  # noqa: BLE001
-                pass
-            page.wait_for_timeout(1500)
+            click_selector("#recaptcha-reload-button")
+            page.wait_for_timeout(1200)
             continue
 
         if expired():
@@ -261,27 +363,54 @@ def solve_recaptcha_audio(
         text = _transcribe(data) if data else None
         _debug(debug, f"recaptcha audio {attempt}: {text!r}")
         if not text:
-            try:
-                bframe.click("#recaptcha-reload-button", timeout=3000)
-            except Exception:  # noqa: BLE001
-                pass
-            page.wait_for_timeout(1500)
+            click_selector("#recaptcha-reload-button")
+            page.wait_for_timeout(1200)
             continue
 
+        filled = False
         try:
             bframe.fill("#audio-response", text)
-            bframe.click("#recaptcha-verify-button")
-        except Exception as exc:  # noqa: BLE001
-            _debug(debug, f"recaptcha submit failed: {exc}")
+            filled = True
+        except Exception:  # noqa: BLE001
+            try:
+                bframe.eval_on_selector(
+                    "#audio-response",
+                    "(el, v) => { el.value = v;"
+                    " el.dispatchEvent(new Event('input', {bubbles: true})); }",
+                    text,
+                )
+                filled = True
+            except Exception as exc:  # noqa: BLE001
+                _debug(debug, f"recaptcha fill failed: {exc}")
+        if not filled:
+            return False
+        if not click_selector("#recaptcha-verify-button", timeout=4000):
+            _debug(debug, "recaptcha submit failed")
             return False
 
-        page.wait_for_timeout(3500)
-        if _anchor_checked(anchor):
+        # Poll for success instead of a fixed sleep: the anchor normally flips
+        # in ~1.5-3 s, and shaving the rest speeds up every gate.
+        verify_until = min(time.monotonic() + 6.0, hard_deadline or 1e18)
+        while time.monotonic() < verify_until:
+            if checked():
+                _debug(debug, f"recaptcha solved on attempt {attempt}")
+                return True
+            page.wait_for_timeout(400)
+        if checked():
             _debug(debug, f"recaptcha solved on attempt {attempt}")
             return True
+
+        msg = bframe_text()
+        if any(marker in msg for marker in blocked_markers):
+            _debug(debug, f"recaptcha blocked: {msg[:120]!r}")
+            return False
+        if "Multiple correct solutions" in msg:
+            _debug(debug, "recaptcha asked for multiple solutions; reloading")
+            click_selector("#recaptcha-reload-button")
+            page.wait_for_timeout(1000)
         # A wrong answer usually loads a fresh clip automatically.
 
-    return _anchor_checked(anchor)
+    return checked()
 
 
 def turnstile_present(page) -> bool:

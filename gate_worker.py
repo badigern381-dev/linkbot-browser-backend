@@ -1268,10 +1268,19 @@ def main(argv: list[str]) -> None:
                     )
                 )
                 if should_submit_form and ready((current, "form"), 3.0):
-                    form_id = info.get("goFormId") or "go-link"
+                    form_id = info.get("goFormId") or ""
                     try:
                         page.evaluate(
-                            "(fid) => { const f=document.getElementById(fid);"
+                            "(fid) => {"
+                            " let f = fid ? document.getElementById(fid) : null;"
+                            " if (!f) f = document.getElementById('go-link')"
+                            "   || document.getElementById('verifyForm');"
+                            " if (!f) { const box = document.querySelector("
+                            "   '.g-recaptcha, .cf-turnstile, iframe[src*=\"recaptcha\"]');"
+                            "   if (box && box.closest) f = box.closest('form'); }"
+                            " if (!f) { const b = document.querySelector("
+                            "   'button[type=submit], input[type=submit]');"
+                            "   if (b && b.closest) f = b.closest('form'); }"
                             " if (!f) return; if (f.requestSubmit) f.requestSubmit();"
                             " else f.submit(); }",
                             form_id,
