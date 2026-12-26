@@ -46,9 +46,28 @@ CF_URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
 API = "https://api.github.com"
 
 
+def publish_diag(line: str) -> None:
+    topic = os.environ.get("NTFY_TOPIC", "").strip()
+    if not topic:
+        return
+    try:
+        req = urllib.request.Request(
+            f"https://ntfy.sh/{topic}",
+            data=("diag " + line[:320]).encode("utf-8"),
+            method="POST",
+            headers={"User-Agent": "linkbot-cloud-backend", "Title": "diag"},
+        )
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            resp.read()
+    except Exception:  # noqa: BLE001 - diagnostics are best effort
+        pass
+
+
 def log(msg: str) -> None:
     ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
     print(f"[{ts}] {msg}", flush=True)
+    if os.environ.get("BACKEND_DIAG", "").strip() == "1":
+        publish_diag(f"[{ts}] {msg}")
 
 
 # --------------------------------------------------------------------------
@@ -358,6 +377,12 @@ def start_cloudflared(
             url = match.group(0)
             break
         time.sleep(0.5)
+    if not url:
+        try:
+            tail = log_path.read_text(encoding="utf-8", errors="replace")[-400:]
+        except OSError:
+            tail = ""
+        log("cloudflared log tail: " + tail.replace("\n", " | ")[-400:])
     return proc, log_path, url
 
 
